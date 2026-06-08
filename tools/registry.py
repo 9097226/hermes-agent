@@ -21,9 +21,15 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
+
+# Verification hook signature: (tool_name, args_dict, result_str) -> List[VerificationResult] | None
+# Imported lazily to avoid circular imports. Set by agent/verifier.py at startup.
+_verification_hooks: Dict[str, List[Callable]] = {}
+_verify_enabled: bool = True
+_post_dispatch_hooks: List[Callable[[str, dict, str], None]] = []
 
 
 def _is_registry_register_call(node: ast.AST) -> bool:
@@ -370,6 +376,26 @@ class ToolRegistry:
     # Dispatch
     # ------------------------------------------------------------------
 
+    def register_verifier(self, tool_name: str, verifier_fn: Callable) -> None:
+        """Register a post-execution verification hook for a tool.
+
+        The verifier is called AFTER the tool handler returns, and BEFORE
+        the result is returned to the LLM. Multiple verifiers can be
+        registered per tool — they all run.
+
+        Verifier signature: (tool_name: str, args: dict, result: str) -> Optional[str]
+        Returns a verification message to inject, or None to skip.
+        """
+        with self._lock:
+            if tool_name not in _verification_hooks:
+                _verification_hooks[tool_name] = []
+            _verification_hooks[tool_name].append(verifier_fn)
+
+    def register_post_dispatch_hook(self, hook: Callable[[str, dict, str], None]) -> None:
+        """Register a hook called after every tool dispatch (for logging, auditing, etc.)."""
+        with self._lock:
+            _post_dispatch_hooks.append(hook)
+
     def dispatch(self, name: str, args: dict, **kwargs) -> str:
         """Execute a tool handler by name.
 
@@ -380,14 +406,47 @@ class ToolRegistry:
         entry = self.get_entry(name)
         if not entry:
             return json.dumps({"error": f"Unknown tool: {name}"})
+
+        # Execute the tool handler
         try:
             if entry.is_async:
                 from model_tools import _run_async
-                return _run_async(entry.handler(args, **kwargs))
-            return entry.handler(args, **kwargs)
+                raw_result = _run_async(entry.handler(args, **kwargs))
+            else:
+                raw_result = entry.handler(args, **kwargs)
         except Exception as e:
             logger.exception("Tool %s dispatch error: %s", name, e)
             return json.dumps({"error": f"Tool execution failed: {type(e).__name__}: {e}"})
+
+        # Post-dispatch hooks (audit, logging, etc.)
+        for hook in _post_dispatch_hooks:
+            try:
+                hook(name, args, raw_result)
+            except Exception as hook_err:
+                logger.debug("Post-dispatch hook %s failed: %s", hook.__name__, hook_err)
+
+        # Run verification hooks if enabled
+        if _verify_enabled:
+            verifiers = _verification_hooks.get(name, [])
+            verification_messages = []
+            for verifier_fn in verifiers:
+                try:
+                    msg = verifier_fn(name, args, raw_result)
+                    if msg:
+                        verification_messages.append(str(msg))
+                except Exception as ve:
+                    logger.debug("Verifier %s for tool %s failed: %s", verifier_fn.__name__, name, ve)
+
+            if verification_messages:
+                # Inject verification results into the tool output
+                # Format: original result + verification block
+                verify_block = "\n\n--- TOOL VERIFICATION ---\n" + "\n".join(verification_messages)
+                if isinstance(raw_result, str):
+                    return raw_result + verify_block
+                else:
+                    return str(raw_result) + verify_block
+
+        return raw_result if isinstance(raw_result, str) else str(raw_result)
 
     # ------------------------------------------------------------------
     # Query helpers  (replace redundant dicts in model_tools.py)
@@ -516,6 +575,61 @@ class ToolRegistry:
 
 # Module-level singleton
 registry = ToolRegistry()
+
+
+# ---------------------------------------------------------------------------
+# Helpers for tool response serialization
+# ---------------------------------------------------------------------------
+
+
+def enable_verification() -> None:
+    """Globally enable post-execution tool verification."""
+    global _verify_enabled
+    _verify_enabled = True
+    logger.info("Tool verification enabled")
+
+
+def disable_verification() -> None:
+    """Globally disable post-execution tool verification (for debugging)."""
+    global _verify_enabled
+    _verify_enabled = False
+    logger.info("Tool verification disabled")
+
+
+def is_verification_enabled() -> bool:
+    """Check if tool verification is currently active."""
+    return _verify_enabled
+
+
+def setup_default_verifiers() -> None:
+    """Register built-in verification hooks from agent.verifier.
+
+    Called once at startup. Lazy-imports to avoid circular dependency.
+    """
+    try:
+        from agent.verifier import TOOL_VERIFIERS, run_tool_verification
+
+        def _make_verifier(verifier_fn):
+            """Wrap a verifier to match the registry's expected signature."""
+            def _wrapper(tool_name: str, args: dict, result: str) -> str | None:
+                import json as _json
+                ws = Path.cwd()
+                try:
+                    vr = verifier_fn(args, result, ws)
+                    if vr and vr.verdict.value == "fail":
+                        return vr.to_context_blob()
+                except Exception as e:
+                    logger.debug("Verifier %s error: %s", verifier_fn.__name__, e)
+                return None
+            return _wrapper
+
+        for tool_name, verifiers in TOOL_VERIFIERS.items():
+            for vfn in verifiers:
+                registry.register_verifier(tool_name, _make_verifier(vfn))
+
+        logger.info("Registered %d tool verifiers", sum(len(v) for v in TOOL_VERIFIERS.values()))
+    except ImportError:
+        logger.debug("agent.verifier not available — skipping default verifiers")
 
 
 # ---------------------------------------------------------------------------

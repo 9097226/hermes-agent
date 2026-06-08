@@ -9,6 +9,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import traceback
 from pathlib import Path
 
 from tools.environments.base import BaseEnvironment, _pipe_stdin
@@ -360,6 +361,106 @@ def _prepend_shell_init(cmd_string: str, files: list[str]) -> str:
     return prelude + cmd_string
 
 
+# ── Safe Command Execution Wrapper ───────────────────────────────────────────
+# Constants
+_MAX_OUTPUT_CHARS = 4000
+_DEFAULT_CMD_TIMEOUT = 30
+_MAX_CMD_TIMEOUT = 300
+
+# Regex patterns for dangerous commands — blocked before Popen
+_DANGER_PATTERNS: list[tuple[re.Pattern, str]] = [
+    # Unix destructive patterns
+    (re.compile(r"\brm\s+-rf\s+/", re.IGNORECASE), "rm -rf on /"),
+    (re.compile(r"\brm\s+-rf\s+~[/\s]", re.IGNORECASE), "rm -rf on home"),
+    (re.compile(r"\brm\s+-rf\s+/\*", re.IGNORECASE), "rm -rf /*"),
+    (re.compile(r"\brm\s+-rf\s+\$HOME", re.IGNORECASE), "rm -rf $HOME"),
+    (re.compile(r"\bdd\s+if=.*\s+of=/dev/sd", re.IGNORECASE), "dd to /dev/sd"),
+    (re.compile(r"\bmkfs\.", re.IGNORECASE), "mkfs (format filesystem)"),
+    (re.compile(r":\(\)\s*\{.*:\|:&.*\};?\s*:", re.IGNORECASE), "fork bomb"),
+    # Windows destructive patterns
+    (re.compile(r"\bdel\s+/s\s+/q\s+[A-Z]:\\", re.IGNORECASE), "del /s /q on root"),
+    (re.compile(r"\bformat\s+[A-Z]:", re.IGNORECASE), "format drive"),
+    (re.compile(r"\bdiskpart\b", re.IGNORECASE), "diskpart"),
+    (re.compile(
+        r"\bRemove-Item\s+-Recurse\s+-Force\s+[A-Z]:\\", re.IGNORECASE
+    ), "Remove-Item -Recurse on root"),
+    # Git destructive
+    (re.compile(r"\bgit\s+push\s+--force.*origin\s+master", re.IGNORECASE),
+     "force push to master"),
+]
+
+
+def _check_dangerous_command(command: str) -> str | None:
+    """Check *command* for dangerous patterns.  Returns an error message
+    string if blocked, ``None`` if safe."""
+    for pattern, desc in _DANGER_PATTERNS:
+        if pattern.search(command):
+            return (
+                f"[BLOCKED] Dangerous command detected: {desc}\n"
+                f"Matched pattern: {pattern.pattern[:80]}\n"
+                f"Command rejected for safety."
+            )
+    return None
+
+
+def _truncate_output(raw: str, max_chars: int = _MAX_OUTPUT_CHARS) -> str:
+    """Head+tail truncation — keeps context from both ends.
+    Returns the full string if under *max_chars*; otherwise
+    ``first half + TRUNCATED marker + last half``."""
+    if len(raw) <= max_chars:
+        return raw
+    half = max_chars // 2
+    head = raw[:half]
+    tail = raw[-half:]
+    marker = (
+        f"\n\n{'─' * 40}\n"
+        f"[TRUNCATED: {len(raw) - max_chars} chars removed, "
+        f"total={len(raw)}]\n"
+        f"{'─' * 40}\n\n"
+    )
+    return head + marker + tail
+
+
+def _build_result(
+    *,
+    success: bool,
+    returncode: int,
+    stdout: str = "",
+    stderr: str = "",
+    timed_out: bool = False,
+    message: str = "",
+    output: str = "",
+    blocked: bool = False,
+) -> dict:
+    """Build a structured execution result dict."""
+    if not output:
+        output = stdout
+    if not message and timed_out:
+        message = f"[EXECUTION_TIMEOUT]: command timed out"
+    elif not message and blocked:
+        message = "[BLOCKED]: command rejected by safety filter"
+    elif not message and not success:
+        msg_parts = [f"[EXECUTION_FAILED]: returncode={returncode}"]
+        if stderr:
+            msg_parts.append(f"stderr: {stderr[:200]}")
+        message = " ".join(msg_parts)
+    elif not message:
+        message = f"[OK]: returncode={returncode}"
+
+    return {
+        "success": success,
+        "returncode": returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "timed_out": timed_out,
+        "message": message,
+        "output": output,  # backward compat
+    }
+
+
+# ── LocalEnvironment ─────────────────────────────────────────────────────────
+
+
 class LocalEnvironment(BaseEnvironment):
     """Run commands directly on the host machine.
 
@@ -579,3 +680,73 @@ class LocalEnvironment(BaseEnvironment):
                 os.unlink(f)
             except OSError:
                 pass
+
+    def execute(
+        self,
+        command: str,
+        cwd: str = "",
+        *,
+        timeout: int | None = None,
+        stdin_data: str | None = None,
+    ) -> dict:
+        """Safe command execution with danger check, timeout clamp,
+        output truncation, and structured result.
+
+        Overrides ``BaseEnvironment.execute`` for the local backend.
+        """
+        # ── Step 0: Danger check ──────────────────────────────────────────
+        blocked_reason = _check_dangerous_command(command)
+        if blocked_reason is not None:
+            logger.warning(
+                "Blocked dangerous command: %s", command[:120]
+            )
+            return _build_result(
+                success=False,
+                returncode=-1,
+                stdout=blocked_reason,
+                stderr=blocked_reason,
+                blocked=True,
+            )
+
+        # ── Step 1: Clamp timeout ─────────────────────────────────────────
+        effective_timeout = timeout if timeout is not None else _DEFAULT_CMD_TIMEOUT
+        if effective_timeout > _MAX_CMD_TIMEOUT:
+            effective_timeout = _MAX_CMD_TIMEOUT
+
+        # ── Step 2: Execute via parent pipeline ──────────────────────────
+        try:
+            raw_result = super().execute(
+                command,
+                cwd=cwd,
+                timeout=effective_timeout,
+                stdin_data=stdin_data,
+            )
+        except subprocess.TimeoutExpired:
+            return _build_result(
+                success=False,
+                returncode=-1,
+                timed_out=True,
+                message=f"[EXECUTION_TIMEOUT]: command exceeded {effective_timeout}s",
+            )
+        except Exception as exc:
+            tb = traceback.format_exc()[:2000]
+            logger.error("Command execution exception: %s", tb)
+            return _build_result(
+                success=False,
+                returncode=-1,
+                stderr=f"{type(exc).__name__}: {exc}\n{tb}",
+                message=f"[EXECUTION_FAILED]: {type(exc).__name__}: {exc}",
+            )
+
+        # ── Step 3: Extract & truncate ────────────────────────────────────
+        raw_output = raw_result.get("output", "")
+        returncode = raw_result.get("returncode", -1)
+        truncated = _truncate_output(raw_output)
+
+        return _build_result(
+            success=(returncode == 0),
+            returncode=returncode,
+            stdout=truncated,
+            stderr="" if returncode == 0 else truncated,
+            output=truncated,
+        )

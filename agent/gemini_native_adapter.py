@@ -831,6 +831,7 @@ class GeminiNativeClient:
         self.chat = _GeminiChatNamespace(self)
         self.is_closed = False
         self._http = http_client or httpx.Client(
+            trust_env=False,
             timeout=timeout or httpx.Timeout(connect=15.0, read=600.0, write=30.0, pool=30.0)
         )
 

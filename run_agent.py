@@ -47,6 +47,7 @@ import ssl
 import sys
 import tempfile
 import time
+import traceback
 import threading
 from types import SimpleNamespace
 import urllib.request
@@ -145,6 +146,7 @@ from agent.error_classifier import classify_api_error, FailoverReason
 from agent.prompt_builder import (
     DEFAULT_AGENT_IDENTITY, PLATFORM_HINTS,
     MEMORY_GUIDANCE, SESSION_SEARCH_GUIDANCE, SKILLS_GUIDANCE,
+    CODE_FIRST_GUIDANCE,
     HERMES_AGENT_HELP_GUIDANCE,
     KANBAN_GUIDANCE,
     build_nous_subscription_prompt,
@@ -187,6 +189,117 @@ from agent.trajectory import (
 )
 from utils import atomic_json_write, base_url_host_matches, base_url_hostname, env_var_enabled, normalize_proxy_url
 from hermes_cli.config import cfg_get
+
+
+# ── Error Reflection Utilities ──────────────────────────────────────────────
+
+# Sensitive patterns to redact from error messages before injection into history
+_SENSITIVE_RE = re.compile(
+    r"""(?ix)                                    # case-insensitive, verbose
+    (api[_-]?key|apikey|auth[_-]?token|bearer|secret|password|credential)
+    \s*[:=]\s*                                    # separator
+    ['\"]?[a-zA-Z0-9+/=._\-]{16,}['\"]?          # value (min 16 chars)
+    |
+    (sk-[a-zA-Z0-9+/=]{20,})                     # OpenAI-style keys
+    |
+    (xai-[a-zA-Z0-9+/=]{20,})                    # xAI keys
+    |
+    (ghp_[a-zA-Z0-9]{20,})                       # GitHub personal tokens
+    |
+    (gho_[a-zA-Z0-9]{20,})                       # GitHub OAuth tokens
+    |
+    (github_pat_[a-zA-Z0-9_]{20,})               # GitHub fine-grained PATs
+    |
+    (Authorization:\s*['\"]?Bearer\s+)[^\s'\"]+  # Auth headers
+""",
+)
+
+# Error signatures that should NOT be retried (unrecoverable)
+_UNRECOVERABLE_ERROR_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("PermissionError", "Permission denied"),
+    ("FileNotFoundError", "File not found"),
+    ("NotADirectoryError", "Not a directory"),
+    ("InterruptedError", "User cancelled"),
+    ("KeyboardInterrupt", "User cancelled"),
+    ("SystemExit", "System shutdown"),
+    ("OSError: [Errno 28]", "Disk full"),
+    ("MemoryError", "System out of memory"),
+    ("ContextLengthExceeded", "Context length exceeded"),
+    ("InvalidRequestError", "Invalid request — likely context overflow"),
+)
+
+# Max same-error retries before giving up
+_MAX_CONSECUTIVE_TOOL_FAILURES = 3
+
+
+def _redact_sensitive_info(text: str) -> str:
+    """Replace API keys, tokens, and auth headers in *text* with ``[REDACTED]``."""
+    return _SENSITIVE_RE.sub("[REDACTED]", text)
+
+
+def _is_unrecoverable_error(error_type: str, error_message: str) -> tuple[bool, str]:
+    """Check if an error is unrecoverable (should stop, not retry).
+
+    Returns ``(is_unrecoverable, reason)``.
+    """
+    combined = f"{error_type}: {error_message}"
+    for pattern, reason in _UNRECOVERABLE_ERROR_PATTERNS:
+        if pattern.lower() in combined.lower():
+            return True, reason
+    return False, ""
+
+
+def _build_error_observation(
+    function_name: str,
+    error: Exception,
+    attempt: int = 1,
+    is_unrecoverable: bool = False,
+) -> str:
+    """Build a structured error observation string for injection into
+    the conversation history.
+
+    Format matches the user's requested Observation format:
+        Action execution failed.
+        Error type: ...
+        Error message: ...
+        Traceback: <truncated>
+        [Optional: recovery hint]
+    """
+    tb = traceback.format_exc()
+    # Truncate traceback — keep first 1500 and last 500 chars
+    if len(tb) > 2000:
+        tb = tb[:1500] + "\n    ... [truncated] ...\n" + tb[-500:]
+
+    # Redact sensitive info from traceback and error message
+    error_msg = _redact_sensitive_info(str(error))
+    tb = _redact_sensitive_info(tb)
+
+    parts = [
+        f"Action execution failed.",
+        f"Tool: {function_name}",
+        f"Error type: {type(error).__name__}",
+        f"Error message: {error_msg}",
+        f"Attempt: {attempt}/{_MAX_CONSECUTIVE_TOOL_FAILURES}",
+        f"Traceback:\n{tb}",
+    ]
+
+    if is_unrecoverable:
+        parts.append(
+            "\nThis error is classified as UNRECOVERABLE. "
+            "Do NOT retry this action. Stop the current task and report the failure."
+        )
+    elif attempt >= _MAX_CONSECUTIVE_TOOL_FAILURES:
+        parts.append(
+            f"\nMaximum retry limit ({_MAX_CONSECUTIVE_TOOL_FAILURES}) reached. "
+            "Stop the current task and report the failure summary."
+        )
+    else:
+        parts.append(
+            "\nPlease analyze the error, correct your action format or parameters, "
+            "and try again."
+        )
+
+    return "\n".join(parts)
 
 
 
@@ -1327,6 +1440,10 @@ class AIAgent:
         self._execution_thread_id: int | None = None  # Set at run_conversation() start
         self._interrupt_thread_signal_pending = False
         self._client_lock = threading.RLock()
+
+        # Tool failure tracking for reflection / retry limits
+        # Key: "tool_name:ErrorType" → consecutive failure count
+        self._tool_failure_tracker: dict[str, int] = {}
 
         # /steer mechanism — inject a user note into the next tool result
         # without interrupting the agent. Unlike interrupt(), steer() does
@@ -5652,6 +5769,9 @@ class AIAgent:
             tool_guidance.append(SESSION_SEARCH_GUIDANCE)
         if "skill_manage" in self.valid_tool_names:
             tool_guidance.append(SKILLS_GUIDANCE)
+        # Code-first execution: always injected — teaches the agent to use
+        # deterministic scripts instead of LLM reasoning when possible.
+        tool_guidance.append(CODE_FIRST_GUIDANCE)
         # Kanban worker/orchestrator lifecycle — only present when the
         # dispatcher spawned this process (kanban_show check_fn gates on
         # HERMES_KANBAN_TASK env var). Normal chat sessions never see
@@ -11052,9 +11172,38 @@ class AIAgent:
                         skip_pre_tool_call_hook=True,
                     )
                     _spinner_result = function_result
+                    # Reset failure tracker for this tool on success
+                    for _k in list(self._tool_failure_tracker.keys()):
+                        if _k.startswith(f"{function_name}:"):
+                            del self._tool_failure_tracker[_k]
                 except Exception as tool_error:
-                    function_result = f"Error executing tool '{function_name}': {tool_error}"
-                    logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
+                    _spinner_result = None
+                    # Track consecutive same-tool failures
+                    _sig = f"{function_name}:{type(tool_error).__name__}"
+                    _prev = self._tool_failure_tracker.get(_sig, 0)
+                    _attempt = _prev + 1
+                    self._tool_failure_tracker[_sig] = _attempt
+                    _unrec, _reason = _is_unrecoverable_error(
+                        type(tool_error).__name__, str(tool_error)
+                    )
+                    function_result = _build_error_observation(
+                        function_name, tool_error,
+                        attempt=_attempt,
+                        is_unrecoverable=_unrec,
+                    )
+                    logger.error(
+                        "handle_function_call raised for %s (attempt %d/%d)%s: %s",
+                        function_name, _attempt, _MAX_CONSECUTIVE_TOOL_FAILURES,
+                        f" [UNRECOVERABLE: {_reason}]" if _unrec else "",
+                        tool_error,
+                        exc_info=True,
+                    )
+                    # Reset tracker on success (done in finally via _spinner_result)
+                    if _attempt >= _MAX_CONSECUTIVE_TOOL_FAILURES:
+                        logger.warning(
+                            "Tool %s failed %d times consecutively — giving up",
+                            function_name, _attempt,
+                        )
                 finally:
                     tool_duration = time.time() - tool_start_time
                     cute_msg = _get_cute_tool_message_impl(function_name, function_args, tool_duration, result=_spinner_result)
@@ -11071,9 +11220,38 @@ class AIAgent:
                         enabled_tools=list(self.valid_tool_names) if self.valid_tool_names else None,
                         skip_pre_tool_call_hook=True,
                     )
+                    # Reset failure tracker for this tool on success
+                    for _k in list(self._tool_failure_tracker.keys()):
+                        if _k.startswith(f"{function_name}:"):
+                            del self._tool_failure_tracker[_k]
                 except Exception as tool_error:
-                    function_result = f"Error executing tool '{function_name}': {tool_error}"
-                    logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
+                    _spinner_result = None
+                    # Track consecutive same-tool failures
+                    _sig = f"{function_name}:{type(tool_error).__name__}"
+                    _prev = self._tool_failure_tracker.get(_sig, 0)
+                    _attempt = _prev + 1
+                    self._tool_failure_tracker[_sig] = _attempt
+                    _unrec, _reason = _is_unrecoverable_error(
+                        type(tool_error).__name__, str(tool_error)
+                    )
+                    function_result = _build_error_observation(
+                        function_name, tool_error,
+                        attempt=_attempt,
+                        is_unrecoverable=_unrec,
+                    )
+                    logger.error(
+                        "handle_function_call raised for %s (attempt %d/%d)%s: %s",
+                        function_name, _attempt, _MAX_CONSECUTIVE_TOOL_FAILURES,
+                        f" [UNRECOVERABLE: {_reason}]" if _unrec else "",
+                        tool_error,
+                        exc_info=True,
+                    )
+                    # Reset tracker on success (done in finally via _spinner_result)
+                    if _attempt >= _MAX_CONSECUTIVE_TOOL_FAILURES:
+                        logger.warning(
+                            "Tool %s failed %d times consecutively — giving up",
+                            function_name, _attempt,
+                        )
                 tool_duration = time.time() - tool_start_time
 
             if isinstance(function_result, str):

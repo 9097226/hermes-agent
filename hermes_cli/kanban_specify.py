@@ -98,28 +98,79 @@ def _truncate(text: str, limit: int) -> str:
     return text[: limit - 1] + "…"
 
 
-_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
+# Regex to extract content from markdown fenced code blocks.
+# Captures everything between ```json ... ``` (handles leading/trailing newlines).
+_FENCED_JSON_RE = re.compile(
+    r"```(?:json)?\s*\n?(.*?)\n?```", re.DOTALL | re.IGNORECASE
+)
+
+# Backup: markdown fence markers anywhere in text (for stripping strays).
+_MD_FENCE_STRIP_RE = re.compile(
+    r"```(?:json|python|javascript|yaml|yml|txt|text)?\s*", re.IGNORECASE
+)
+
+# Greedy regex — used ONLY as a last-resort fallback, not the primary path.
+_JSON_BLOB_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 
 def _extract_json_blob(raw: str) -> Optional[dict]:
-    """Lenient JSON extraction — tolerates fenced code blocks and
-    leading/trailing whitespace. Returns None if nothing parses."""
-    if not raw:
+    """Lenient JSON extraction from LLM output.
+
+    Extraction priority (stops at first success):
+    1. Extract from markdown-fenced code blocks (```json ... ```).
+    2. Use ``json.JSONDecoder.raw_decode`` to find the first valid JSON
+       dict — robust for nested braces, handles preamble/epilogue.
+    3. Greedy ``{.*}`` regex as last-resort fallback.
+
+    Returns None if no valid JSON dict can be extracted.
+    """
+    if not raw or not raw.strip():
         return None
-    stripped = _FENCE_RE.sub("", raw.strip())
-    # Greedy: find the first `{` and last `}` and try that slice.
-    first = stripped.find("{")
-    last = stripped.rfind("}")
-    if first == -1 or last == -1 or last <= first:
-        return None
-    candidate = stripped[first : last + 1]
-    try:
-        val = json.loads(candidate)
-    except (ValueError, json.JSONDecodeError):
-        return None
-    if not isinstance(val, dict):
-        return None
-    return val
+
+    text = raw.strip()
+
+    # ── Phase 1: Fenced code block extraction ─────────────────────────
+    fenced = _FENCED_JSON_RE.findall(text)
+    if fenced:
+        for blk in fenced:
+            candidate = blk.strip()
+            if not candidate:
+                continue
+            try:
+                val = json.loads(candidate)
+            except (ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(val, dict):
+                return val
+        # All fenced blocks failed — fall through to Phase 2.
+
+    # ── Phase 2: raw_decode — find first valid JSON object ────────────
+    # Unlike greedy regex, raw_decode handles nested braces correctly
+    # and stops at the boundary of the first complete JSON value.
+    decoder = json.JSONDecoder()
+    idx = 0
+    while idx < len(text):
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+            if isinstance(obj, dict):
+                return obj
+            idx = end  # skip past this non-dict JSON value
+        except json.JSONDecodeError:
+            idx += 1  # advance one char and retry
+
+    # ── Phase 3: Last-resort greedy regex fallback ────────────────────
+    # Strips stray fence markers first, then tries {.*} extraction.
+    cleaned = _MD_FENCE_STRIP_RE.sub("", text).replace("```", "")
+    match = _JSON_BLOB_RE.search(cleaned)
+    if match:
+        try:
+            val = json.loads(match.group(0))
+            if isinstance(val, dict):
+                return val
+        except (ValueError, json.JSONDecodeError):
+            pass
+
+    return None
 
 
 def _profile_author() -> str:
