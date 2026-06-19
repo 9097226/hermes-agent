@@ -183,12 +183,63 @@ from agent.tool_guardrails import (
     append_toolguard_guidance,
     toolguard_synthetic_result,
 )
+from agent.governance_policy import GovernanceAction, GovernanceController, classify_tool_call
+from agent.governance_trace import GovernanceTraceStore
+from agent.completion_validator import CompletionValidator
+from agent.gate_analyzer import analyze_request
 from agent.trajectory import (
     convert_scratchpad_to_think, has_incomplete_scratchpad,
     save_trajectory as _save_trajectory_to_file,
 )
 from utils import atomic_json_write, base_url_host_matches, base_url_hostname, env_var_enabled, normalize_proxy_url
 from hermes_cli.config import cfg_get
+
+
+# Deterministic preflight shared by sequential and concurrent tool paths.
+def _governance_preflight_result(
+    function_name: str,
+    function_args: dict,
+    controller: Optional[GovernanceController] = None,
+) -> Optional[str]:
+    decision = (
+        controller.before_call(function_name, function_args)
+        if controller is not None
+        else classify_tool_call(function_name, function_args)
+    )
+    if decision.action is GovernanceAction.ALLOW:
+        return None
+
+    if decision.action is GovernanceAction.BLOCK:
+        approval_result = {
+            "approved": False,
+            "status": "blocked",
+            "message": decision.reason,
+        }
+    else:
+        from tools.approval import check_governance_approval
+
+        approval_result = check_governance_approval(
+            decision.rule_id,
+            function_name,
+            decision.reason,
+            approval_callback=_get_approval_callback(),
+        )
+
+    if approval_result.get("approved") is True:
+        return None
+
+    return json.dumps(
+        {
+            "error": approval_result.get("message") or decision.reason,
+            "status": approval_result.get("status", "blocked"),
+            "governance": {
+                "action": decision.action.value,
+                "risk": decision.risk.value,
+                "rule_id": decision.rule_id,
+            },
+        },
+        ensure_ascii=False,
+    )
 
 
 # ── Error Reflection Utilities ──────────────────────────────────────────────
@@ -1433,6 +1484,7 @@ class AIAgent:
         self._executing_tools = False
         self._tool_guardrails = ToolCallGuardrailController()
         self._tool_guardrail_halt_decision: ToolGuardrailDecision | None = None
+        self._governance_controller = GovernanceController()
 
         # Interrupt mechanism for breaking out of tool loops
         self._interrupt_requested = False
@@ -1946,6 +1998,8 @@ class AIAgent:
         self.logs_dir = hermes_home / "sessions"
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.session_log_file = self.logs_dir / f"session_{self.session_id}.json"
+        self._governance_trace = GovernanceTraceStore(self.session_id)
+        self._governance_trace_failed = False
         
         # Track conversation messages for session logging
         self._session_messages: List[Dict[str, Any]] = []
@@ -1993,6 +2047,13 @@ class AIAgent:
             )
         except Exception as _tlg_err:
             logger.warning("Tool loop guardrail config ignored: %s", _tlg_err)
+        try:
+            governance_cfg = _agent_cfg.get("governance", {})
+            self._governance_controller = GovernanceController(
+                max_delegated_children=governance_cfg.get("max_delegated_children", 3)
+            )
+        except Exception as _governance_err:
+            logger.warning("Governance config ignored: %s", _governance_err)
         # Cache only the derived auxiliary compression context override that is
         # needed later by the startup feasibility check.  Avoid exposing a
         # broad pseudo-public config object on the agent instance.
@@ -10328,6 +10389,31 @@ class AIAgent:
             self._set_tool_guardrail_halt(decision)
         return function_result
 
+    def _record_governance_tool_event(
+        self,
+        tool_name: str,
+        function_args: dict,
+        function_result: Any,
+        tool_call_id: str,
+        *,
+        failed: bool,
+        blocked: bool,
+        duration_seconds: float,
+    ) -> None:
+        try:
+            self._governance_trace.record_tool_result(
+                tool_name,
+                function_args,
+                function_result,
+                tool_call_id,
+                failed=failed,
+                blocked=blocked,
+                duration_seconds=duration_seconds,
+            )
+        except Exception as exc:
+            self._governance_trace_failed = True
+            logger.error("Governance trace write failed for %s: %s", tool_name, exc, exc_info=True)
+
     def _guardrail_block_result(self, decision: ToolGuardrailDecision) -> str:
         self._set_tool_guardrail_halt(decision)
         return toolguard_synthetic_result(decision)
@@ -10547,23 +10633,26 @@ class AIAgent:
                 except Exception:
                     pass
 
-            block_result = None
+            block_result = _governance_preflight_result(
+                function_name, function_args, self._governance_controller
+            )
             blocked_by_guardrail = False
-            try:
-                from hermes_cli.plugins import get_pre_tool_call_block_message
-                block_message = get_pre_tool_call_block_message(
-                    function_name, function_args, task_id=effective_task_id or "",
-                )
-            except Exception:
-                block_message = None
+            if block_result is None:
+                try:
+                    from hermes_cli.plugins import get_pre_tool_call_block_message
+                    block_message = get_pre_tool_call_block_message(
+                        function_name, function_args, task_id=effective_task_id or "",
+                    )
+                except Exception:
+                    block_message = None
 
-            if block_message is not None:
-                block_result = json.dumps({"error": block_message}, ensure_ascii=False)
-            else:
-                guardrail_decision = self._tool_guardrails.before_call(function_name, function_args)
-                if not guardrail_decision.allows_execution:
-                    block_result = self._guardrail_block_result(guardrail_decision)
-                    blocked_by_guardrail = True
+                if block_message is not None:
+                    block_result = json.dumps({"error": block_message}, ensure_ascii=False)
+                else:
+                    guardrail_decision = self._tool_guardrails.before_call(function_name, function_args)
+                    if not guardrail_decision.allows_execution:
+                        block_result = self._guardrail_block_result(guardrail_decision)
+                        blocked_by_guardrail = True
 
             parsed_calls.append((tool_call, function_name, function_args, block_result, blocked_by_guardrail))
 
@@ -10792,6 +10881,17 @@ class AIAgent:
                         failed=is_error,
                     )
 
+                _trace_failed, _ = _detect_tool_failure(name, function_result)
+                self._record_governance_tool_event(
+                    name,
+                    args,
+                    function_result,
+                    tc.id,
+                    failed=_trace_failed,
+                    blocked=blocked,
+                    duration_seconds=tool_duration,
+                )
+
                 if is_error:
                     _err_text = _multimodal_text_summary(function_result)
                     result_preview = _err_text[:200] if len(_err_text) > 200 else _err_text
@@ -10918,23 +11018,33 @@ class AIAgent:
             if not isinstance(function_args, dict):
                 function_args = {}
 
+            # Deterministic governance runs before extensible plugin policies.
+            _governance_block_result = _governance_preflight_result(
+                function_name, function_args, self._governance_controller
+            )
+
             # Check plugin hooks for a block directive before executing.
             _block_msg: Optional[str] = None
-            try:
-                from hermes_cli.plugins import get_pre_tool_call_block_message
-                _block_msg = get_pre_tool_call_block_message(
-                    function_name, function_args, task_id=effective_task_id or "",
-                )
-            except Exception:
-                pass
+            if _governance_block_result is None:
+                try:
+                    from hermes_cli.plugins import get_pre_tool_call_block_message
+                    _block_msg = get_pre_tool_call_block_message(
+                        function_name, function_args, task_id=effective_task_id or "",
+                    )
+                except Exception:
+                    pass
 
             _guardrail_block_decision: ToolGuardrailDecision | None = None
-            if _block_msg is None:
+            if _governance_block_result is None and _block_msg is None:
                 guardrail_decision = self._tool_guardrails.before_call(function_name, function_args)
                 if not guardrail_decision.allows_execution:
                     _guardrail_block_decision = guardrail_decision
 
-            _execution_blocked = _block_msg is not None or _guardrail_block_decision is not None
+            _execution_blocked = (
+                _governance_block_result is not None
+                or _block_msg is not None
+                or _guardrail_block_decision is not None
+            )
 
             if _execution_blocked:
                 # Tool blocked by plugin or guardrail policy — skip counters,
@@ -11009,7 +11119,10 @@ class AIAgent:
 
             tool_start_time = time.time()
 
-            if _block_msg is not None:
+            if _governance_block_result is not None:
+                function_result = _governance_block_result
+                tool_duration = 0.0
+            elif _block_msg is not None:
                 # Tool blocked by plugin policy — return error without executing.
                 function_result = json.dumps({"error": _block_msg}, ensure_ascii=False)
                 tool_duration = 0.0
@@ -11281,6 +11394,16 @@ class AIAgent:
                 logger.warning("Tool %s returned error (%.2fs): %s", function_name, tool_duration, result_preview)
             else:
                 logger.info("tool %s completed (%.2fs, %d chars)", function_name, tool_duration, _result_len)
+
+            self._record_governance_tool_event(
+                function_name,
+                function_args,
+                function_result,
+                tool_call.id,
+                failed=_is_error_result,
+                blocked=_execution_blocked,
+                duration_seconds=tool_duration,
+            )
 
             if not _execution_blocked and self.tool_progress_callback:
                 try:
@@ -11669,6 +11792,13 @@ class AIAgent:
         if isinstance(persist_user_message, str):
             persist_user_message = _sanitize_surrogates(persist_user_message)
 
+        self._governance_trace_failed = False
+        try:
+            self._governance_trace.start_turn(user_message if isinstance(user_message, str) else "")
+        except Exception as exc:
+            self._governance_trace_failed = True
+            logger.error("Governance turn checkpoint failed: %s", exc, exc_info=True)
+
         # Store stream callback for _interruptible_api_call to pick up
         self._stream_callback = stream_callback
         self._persist_user_message_idx = None
@@ -11696,6 +11826,32 @@ class AIAgent:
         self._unicode_sanitization_passes = 0
         self._tool_guardrails.reset_for_turn()
         self._tool_guardrail_halt_decision = None
+        self._governance_controller.reset_for_turn()
+        governance_route = {
+            "recommended_path": "unknown",
+            "cognitive_type": "unknown",
+            "risk": "unknown",
+        }
+        try:
+            gate_analysis = analyze_request(
+                user_message if isinstance(user_message, str) else str(user_message)
+            )
+            governance_route = {
+                "recommended_path": gate_analysis.recommended_path,
+                "cognitive_type": gate_analysis.cognitive_type.value,
+                "risk": gate_analysis.risk.value,
+            }
+            self._governance_controller.configure_route(gate_analysis.recommended_path)
+            self._governance_trace.record_route(
+                recommended_path=gate_analysis.recommended_path,
+                cognitive_type=gate_analysis.cognitive_type.value,
+                risk=gate_analysis.risk.value,
+                reason=gate_analysis.reason,
+            )
+        except Exception as exc:
+            self._governance_trace_failed = True
+            self._governance_controller.configure_route("code_only")
+            logger.error("Governance route analysis failed: %s", exc, exc_info=True)
         # True until the server rejects an image_url content part with an error
         # like "Only 'text' content type is supported."  Set to False on first
         # rejection and kept False for the rest of the session so we never re-send
@@ -15181,22 +15337,28 @@ class AIAgent:
                         exc_info=True,
                     )
 
-        # Determine if conversation completed successfully
-        completed = final_response is not None and api_call_count < self.max_iterations
+        try:
+            governance_qa0 = self._governance_trace.run_qa0()
+        except Exception as exc:
+            self._governance_trace_failed = True
+            governance_qa0 = {
+                "passed": False,
+                "issues": [f"QA-0 execution failed: {type(exc).__name__}"],
+                "evidence_count": 0,
+            }
+            logger.error("Governance QA-0 failed: %s", exc, exc_info=True)
 
-        # Save trajectory if enabled.  ``user_message`` may be a multimodal
-        # list of parts; the trajectory format wants a plain string.
-        self._save_trajectory(messages, _summarize_user_message_for_log(user_message), completed)
+        # A turn cannot be marked completed when its mandatory trace or QA-0
+        # failed, even if the model emitted a fluent final response.
+        completed = (
+            final_response is not None
+            and api_call_count < self.max_iterations
+            and not self._governance_trace_failed
+            and governance_qa0.get("passed") is True
+        )
 
         # Clean up VM and browser for this task after conversation completes
         self._cleanup_task_resources(effective_task_id)
-
-        # Persist session to both JSON log and SQLite only after private retry
-        # scaffolding has been removed. Otherwise a later user "continue" turn
-        # can replay assistant("(empty)") / recovery nudges and fall into the
-        # same empty-response loop again.
-        self._drop_trailing_empty_response_scaffolding(messages)
-        self._persist_session(messages, conversation_history)
 
         # ── Turn-exit diagnostic log ─────────────────────────────────────
         # Always logged at INFO so agent.log captures WHY every turn ended.
@@ -15263,6 +15425,57 @@ class AIAgent:
             except Exception as exc:
                 logger.warning("transform_llm_output hook failed: %s", exc)
 
+        completion_validation = {
+            "passed": False,
+            "claims": [],
+            "bindings": {},
+            "issues": [{"reason": "no final response to validate"}],
+        }
+        if final_response and not interrupted:
+            try:
+                validation = CompletionValidator(self._governance_trace).validate(
+                    final_response,
+                    qa0_passed=(
+                        governance_qa0.get("passed") is True
+                        and not self._governance_trace_failed
+                    ),
+                    route_satisfied=self._governance_controller.route_satisfied,
+                )
+                final_response = validation.response
+                completed = completed and validation.passed
+                completion_validation = {
+                    "passed": validation.passed,
+                    "claims": validation.claims,
+                    "bindings": validation.bindings,
+                    "issues": validation.issues,
+                }
+
+                # Replace the final assistant text before any durable write so
+                # an unverified completion claim cannot survive in session DB.
+                for _msg in reversed(messages):
+                    if _msg.get("role") == "assistant" and not _msg.get("tool_calls"):
+                        _msg["content"] = final_response
+                        break
+            except Exception as exc:
+                completed = False
+                final_response = (
+                    "[系统强制] 完成状态：未验证。完成声明校验器执行失败，"
+                    "本轮不得标记为完成。"
+                )
+                completion_validation = {
+                    "passed": False,
+                    "claims": [],
+                    "bindings": {},
+                    "issues": [{"reason": f"validator failure: {type(exc).__name__}"}],
+                }
+                logger.error("Completion validation failed: %s", exc, exc_info=True)
+
+        # Persist only the evidence-checked response. ``user_message`` may be
+        # multimodal; trajectories use a plain summary string.
+        self._save_trajectory(messages, _summarize_user_message_for_log(user_message), completed)
+        self._drop_trailing_empty_response_scaffolding(messages)
+        self._persist_session(messages, conversation_history)
+
         # Plugin hook: post_llm_call
         # Fired once per turn after the tool-calling loop completes.
         # Plugins can use this to persist conversation data (e.g. sync
@@ -15306,6 +15519,10 @@ class AIAgent:
             "messages": messages,
             "api_calls": api_call_count,
             "completed": completed,
+            "governance_qa0": governance_qa0,
+            "governance_checkpoint": str(self._governance_trace.checkpoint_path),
+            "completion_validation": completion_validation,
+            "governance_route": governance_route,
             "turn_exit_reason": _turn_exit_reason,
             "partial": False,  # True only when stopped due to invalid tool calls
             "interrupted": interrupted,

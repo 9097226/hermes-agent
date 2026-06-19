@@ -984,6 +984,92 @@ def check_dangerous_command(command: str, env_type: str,
     return {"approved": True, "message": None}
 
 
+def check_governance_approval(
+    rule_id: str,
+    tool_name: str,
+    description: str,
+    approval_callback=None,
+) -> dict:
+    """Require explicit approval for a deterministic P5 governance decision.
+
+    Unlike terminal approval, P5 governance cannot be bypassed by YOLO mode,
+    ``approvals.mode: off``, or a permanent allowlist. Cron and unattended
+    invocations fail closed. Only a single action or the current session can
+    be approved, and raw tool arguments are never accepted by this function.
+    """
+    safe_rule = str(rule_id or "p5.unknown").strip() or "p5.unknown"
+    safe_tool = str(tool_name or "unknown_tool").strip() or "unknown_tool"
+    safe_description = str(description or "High-risk action").strip() or "High-risk action"
+    pattern_key = f"governance:{safe_rule}:{safe_tool}"
+    session_key = get_current_session_key(default="")
+
+    if is_approved(session_key, pattern_key):
+        return {"approved": True, "message": None, "rule_id": safe_rule}
+
+    if os.getenv("HERMES_CRON_SESSION"):
+        return {
+            "approved": False,
+            "status": "blocked",
+            "rule_id": safe_rule,
+            "message": (
+                f"BLOCKED by governance rule {safe_rule}: P5 action '{safe_tool}' "
+                "cannot run in a cron session without a present human approver."
+            ),
+        }
+
+    if _is_gateway_approval_context():
+        pending = {
+            "command": f"tool:{safe_tool}",
+            "pattern_key": pattern_key,
+            "rule_id": safe_rule,
+            "description": safe_description,
+        }
+        submit_pending(session_key, pending)
+        return {
+            "approved": False,
+            "status": "approval_required",
+            "rule_id": safe_rule,
+            "tool_name": safe_tool,
+            "description": safe_description,
+            "message": (
+                f"P5 approval required by {safe_rule} for tool '{safe_tool}': "
+                f"{safe_description}"
+            ),
+        }
+
+    if not os.getenv("HERMES_INTERACTIVE"):
+        return {
+            "approved": False,
+            "status": "blocked",
+            "rule_id": safe_rule,
+            "message": (
+                f"BLOCKED by governance rule {safe_rule}: P5 action '{safe_tool}' "
+                "requires an interactive human approval channel."
+            ),
+        }
+
+    choice = prompt_dangerous_approval(
+        f"tool:{safe_tool}",
+        f"P5 {safe_rule}: {safe_description}",
+        allow_permanent=False,
+        approval_callback=approval_callback,
+    )
+    if choice in {"session", "always"}:
+        approve_session(session_key, pattern_key)
+    if choice in {"once", "session", "always"}:
+        return {"approved": True, "message": None, "rule_id": safe_rule}
+
+    return {
+        "approved": False,
+        "status": "blocked",
+        "rule_id": safe_rule,
+        "message": (
+            f"BLOCKED: User denied P5 action '{safe_tool}' under governance rule "
+            f"{safe_rule}. Do not retry without a new user request."
+        ),
+    }
+
+
 # =========================================================================
 # Combined pre-exec guard (tirith + dangerous command detection)
 # =========================================================================

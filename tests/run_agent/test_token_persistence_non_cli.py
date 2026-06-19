@@ -49,7 +49,8 @@ def test_run_conversation_persists_tokens_for_telegram_sessions():
 
     result = agent.run_conversation("hello")
 
-    assert result["final_response"] == "done"
+    assert result["final_response"].startswith("[系统强制] 完成状态：未验证")
+    assert result["completion_validation"]["passed"] is False
     session_db.update_token_counts.assert_called_once()
     assert session_db.update_token_counts.call_args.args[0] == "telegram-session"
 
@@ -60,7 +61,8 @@ def test_run_conversation_persists_tokens_for_cron_sessions():
 
     result = agent.run_conversation("hello")
 
-    assert result["final_response"] == "done"
+    assert result["final_response"].startswith("[系统强制] 完成状态：未验证")
+    assert result["completion_validation"]["passed"] is False
     session_db.update_token_counts.assert_called_once()
     assert session_db.update_token_counts.call_args.args[0] == "cron-session"
 

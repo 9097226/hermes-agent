@@ -746,6 +746,7 @@ def trigger_job(job_id: str) -> Optional[Dict[str, Any]]:
             "paused_at": None,
             "paused_reason": None,
             "next_run_at": _hermes_now().isoformat(),
+            "manual_triggered_at": _hermes_now().isoformat(),
         },
     )
 
@@ -786,6 +787,7 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                 job["last_error"] = error if not success else None
                 # Track delivery failures separately — cleared on successful delivery
                 job["last_delivery_error"] = delivery_error
+                job["manual_triggered_at"] = None
                 
                 # Increment completed count
                 if job.get("repeat"):

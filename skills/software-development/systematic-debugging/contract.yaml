@@ -1,0 +1,92 @@
+# Contract for skill: systematic-debugging
+# Verification contract — enables independent checking that the skill
+# was applied correctly, not just that the LLM says it was.
+
+version: "0.1.0"
+
+input:
+  description: "A bug report or failing test with reproducible steps"
+  required:
+    - "bug_description"     # What is the symptom?
+    - "reproduction_steps"  # How to reproduce it
+  optional:
+    - "error_log"           # Full error output
+    - "failing_test"        # Path to the failing test
+    - "affected_files"      # Files likely involved
+  types:
+    bug_description: "str"
+    reproduction_steps: "list[str]"
+    error_log: "str"
+    failing_test: "str (path)"
+
+output:
+  description: "Root cause identified, fix applied, regression test passing"
+  expected_fields:
+    - "root_cause"              # The actual root cause (not symptom)
+    - "root_cause_evidence"     # Evidence proving the root cause
+    - "phase1_complete"         # Root cause investigation done?
+    - "fix_applied"             # Fix implemented
+    - "regression_test_added"   # Test that would fail without the fix
+    - "all_tests_pass"          # Full suite passes after fix
+  types:
+    root_cause: "str"
+    root_cause_evidence: "str"
+    phase1_complete: "bool"
+    fix_applied: "bool"
+    regression_test_added: "bool"
+    all_tests_pass: "bool"
+
+  success_indicators:
+    - "root cause"
+    - "regression test"
+    - "test passes"
+    - "PASSED"
+    - "original error no longer occurs"
+
+  failure_indicators:
+    - "just a quick fix"
+    - "seems to work now"
+    - "couldn't reproduce"
+    - "tried multiple things"
+    - "not sure why"
+    - "works on my machine"
+    - "maybe it was"
+
+verification:
+  hooks:
+    - test_run:     "Failing test must PASS after fix"
+    - test_run:     "Regression test must exist and PASS"
+    - test_run:     "Full test suite must still PASS (no regressions)"
+    - file_exists:  "Regression test file must exist"
+    - diff:         "Fix changes are minimal and targeted (not shotgun debugging)"
+
+  test_cases:
+    - name: "Root cause explicitly stated"
+      check: "Output contains a root cause statement, not just a symptom description"
+
+    - name: "Evidence provided for root cause"
+      check: "Output cites specific file paths, line numbers, or stack traces"
+
+    - name: "Only one root cause per fix"
+      check: "Fix addresses a single root cause (not multiple unrelated changes)"
+
+    - name: "Regression test exists"
+      check: "A test file was created/modified that specifically tests the root cause"
+
+    - name: "Regression test fails without the fix"
+      check: "Running the regression test on code before the fix produces a failure"
+
+    - name: "Original bug is fixed"
+      check: "The original reproduction steps now succeed"
+
+    - name: "No shotgunning"
+      check: "The diff contains changes focused on one file/function (not scattered changes)"
+
+    - name: "No anti-patterns in output"
+      check: "None of failure_indicators found in agent output"
+
+stats:
+  last_verified: ""
+  verification_count: 0
+  failure_count: 0
+  success_rate: 1.0

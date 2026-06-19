@@ -1,0 +1,89 @@
+# Contract for skill: subagent-driven-development
+# Verification contract — enables independent checking that the skill
+# was applied correctly, not just that the LLM says it was.
+
+version: "0.1.0"
+
+# What does this skill require as input?
+input:
+  description: "An implementation plan with clearly defined tasks"
+  required:
+    - "plan_file"          # Path to the plan markdown file
+    - "task_list"           # Extracted list of tasks from plan
+  optional:
+    - "project_root"        # Root directory for the project
+    - "test_command"        # Override default test command
+  types:
+    plan_file: "str (path)"
+    task_list: "list[dict]"
+    project_root: "str (path)"
+    test_command: "str"
+
+# What should the completed skill produce?
+output:
+  description: "Implemented code with passing tests, passed reviews"
+  expected_fields:
+    - "implemented_files"   # Files created/modified by subagents
+    - "all_tests_pass"      # Full test suite passes
+    - "spec_review_pass"    # Each task passed spec compliance review
+    - "quality_review_pass" # Each task passed code quality review
+    - "final_integration_pass"  # Integration review passed
+  types:
+    implemented_files: "list[str]"
+    all_tests_pass: "bool"
+    spec_review_pass: "bool"
+    quality_review_pass: "bool"
+    final_integration_pass: "bool"
+
+  # Patterns that indicate success (must be present in tool output)
+  success_indicators:
+    - "PASS"
+    - "all tests passing"
+    - "APPROVED"
+    - "✅"
+    - "test session"
+
+  # Patterns that indicate failure (must NOT be present)
+  failure_indicators:
+    - "close enough"
+    - "skipping review"
+    - "skip spec"
+    - "skip quality"
+    - "self-review only"
+    - "no tests yet"
+    - "will add tests later"
+
+# How to verify the skill worked
+verification:
+  hooks:
+    - file_exists:  "Each file in implemented_files must exist"
+    - test_run:     "Run full test suite, assert 0 failures"
+    - schema:       "Review outputs contain PASS or APPROVED verdict"
+    - diff:         "Compare before/after state of codebase"
+    - consistency:  "No task completed without both spec + quality review"
+
+  test_cases:
+    - name: "Every task has spec review"
+      check: "Count spec review dispatches >= count implementer dispatches"
+
+    - name: "Every task has quality review"
+      check: "Count quality review dispatches >= count implementer dispatches"
+
+    - name: "No quality review before spec pass"
+      check: "Quality review start time > spec review pass time for each task"
+
+    - name: "All tests pass at end"
+      check: "Final test_run exit_code == 0 and failed == 0"
+
+    - name: "All files exist"
+      check: "For each path in implemented_files: file_exists returns true"
+
+    - name: "No anti-patterns in output"
+      check: "None of failure_indicators found in agent output"
+
+# Auto-generated stats (updated by verification runs)
+stats:
+  last_verified: ""
+  verification_count: 0
+  failure_count: 0
+  success_rate: 1.0

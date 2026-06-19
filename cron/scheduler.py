@@ -38,6 +38,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from hermes_constants import get_hermes_home
 from hermes_cli.config import load_config, _expand_env_vars
 from hermes_time import now as _hermes_now
+from cron.health_monitor import HealthMonitor
+from cron.notification_policy import NotificationDecision, NotificationPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +144,69 @@ def _get_lock_paths() -> tuple[Path, Path]:
     hermes_home = _get_hermes_home()
     lock_dir = hermes_home / "cron"
     return lock_dir, lock_dir / ".tick.lock"
+
+
+def _notification_decision(job: dict) -> NotificationDecision:
+    try:
+        cfg = load_config() or {}
+        quiet_cfg = (cfg.get("governance", {}) or {}).get("quiet_hours", {}) or {}
+    except Exception:
+        quiet_cfg = {}
+    if quiet_cfg.get("enabled", True) is False:
+        return NotificationDecision(True, "quiet_hours_disabled")
+    policy = NotificationPolicy(
+        quiet_start_hour=quiet_cfg.get("start_hour", 23),
+        quiet_end_hour=quiet_cfg.get("end_hour", 8),
+    )
+    return policy.decide(
+        now=_hermes_now(),
+        priority=job.get("priority", "normal"),
+        user_initiated=bool(job.get("manual_triggered_at")),
+    )
+
+
+def _run_health_check_if_due(adapters=None, loop=None) -> Optional[dict]:
+    try:
+        cfg = load_config() or {}
+        health_cfg = (cfg.get("governance", {}) or {}).get("health_checks", {}) or {}
+        if health_cfg.get("enabled", True) is False:
+            return None
+        monitor = HealthMonitor(
+            _get_hermes_home(),
+            interval_minutes=health_cfg.get("interval_minutes", 60),
+            min_free_mb=health_cfg.get("min_free_mb", 512),
+        )
+        report = monitor.run_if_due(now=_hermes_now())
+        if not report or report.get("status") == "ok":
+            return report
+        if health_cfg.get("notify_on_issue", False) is not True:
+            logger.warning(
+                "Hermes health check reported %s; report saved at %s",
+                report.get("status"),
+                monitor.report_path,
+            )
+            return report
+
+        issue_lines = "\n".join(
+            f"- {issue.get('check')}: {issue.get('message')}"
+            for issue in report.get("issues", [])
+        )
+        health_job = {
+            "id": "system-health",
+            "name": "Hermes health check",
+            "deliver": "origin",
+            "priority": "critical" if report.get("status") == "critical" else "warning",
+        }
+        _deliver_result(
+            health_job,
+            f"Hermes health status: {report.get('status')}\n{issue_lines}",
+            adapters=adapters,
+            loop=loop,
+        )
+        return report
+    except Exception as exc:
+        logger.error("Scheduled health check failed: %s", exc, exc_info=True)
+        return {"status": "critical", "issues": [{"check": "health_monitor", "message": type(exc).__name__}]}
 
 
 def _resolve_origin(job: dict) -> Optional[dict]:
@@ -489,6 +554,15 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
 
     Returns None on success, or an error string on failure.
     """
+    notification_decision = _notification_decision(job)
+    if not notification_decision.deliver:
+        logger.info(
+            "Job '%s': delivery suppressed by %s; execution output remains saved locally",
+            job.get("id", "?"),
+            notification_decision.reason,
+        )
+        return None
+
     targets = _resolve_delivery_targets(job)
     if not targets:
         if job.get("deliver", "local") != "local":
@@ -1688,6 +1762,7 @@ def tick(verbose: bool = True, adapters=None, loop=None) -> int:
 
     try:
         due_jobs = get_due_jobs()
+        _run_health_check_if_due(adapters=adapters, loop=loop)
 
         if verbose and not due_jobs:
             logger.info("%s - No jobs due", _hermes_now().strftime('%H:%M:%S'))
@@ -1749,7 +1824,15 @@ def tick(verbose: bool = True, adapters=None, loop=None) -> int:
                 delivery_error = None
                 if should_deliver:
                     try:
-                        delivery_error = _deliver_result(job, deliver_content, adapters=adapters, loop=loop)
+                        delivery_job = dict(job)
+                        if not success:
+                            delivery_job["priority"] = "error"
+                        delivery_error = _deliver_result(
+                            delivery_job,
+                            deliver_content,
+                            adapters=adapters,
+                            loop=loop,
+                        )
                     except Exception as de:
                         delivery_error = str(de)
                         logger.error("Delivery failed for job %s: %s", job["id"], de)

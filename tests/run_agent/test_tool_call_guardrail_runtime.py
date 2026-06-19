@@ -232,7 +232,8 @@ def test_default_run_conversation_warns_without_guardrail_halt():
     assert mock_hfc.call_count == 3
     assert result["turn_exit_reason"].startswith("text_response")
     assert "guardrail" not in result
-    assert result["final_response"] == "done"
+    assert result["final_response"].startswith("[系统强制] 完成状态：未验证")
+    assert result["completion_validation"]["passed"] is False
     tool_contents = [m["content"] for m in result["messages"] if m.get("role") == "tool"]
     assert any("repeated_exact_failure_warning" in content for content in tool_contents)
 

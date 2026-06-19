@@ -1,0 +1,103 @@
+# Contract for skill: test-driven-development
+# Verification contract — enables independent checking that the skill
+# was applied correctly, not just that the LLM says it was.
+#
+# TDD is the easiest skill to verify deterministically because its
+# cycle is entirely testable: RED → GREEN → REFACTOR leaves a trail
+# of git commits and test output that can be mechanically checked.
+
+version: "0.1.0"
+
+input:
+  description: "A feature specification or bug to fix"
+  required:
+    - "feature_spec"        # What should be built?
+  optional:
+    - "test_command"        # Command to run tests (default: pytest)
+    - "test_directory"      # Where tests live
+  types:
+    feature_spec: "str"
+    test_command: "str"
+    test_directory: "str (path)"
+
+output:
+  description: "Production code with passing tests, RED-GREEN-REFACTOR cycle followed"
+  expected_fields:
+    - "test_file"            # The test file created first
+    - "production_file"      # The production file created after test
+    - "red_phase_verified"   # Test was observed failing
+    - "green_phase_verified" # Test was observed passing
+    - "refactor_phase_done"  # Refactoring completed (optional)
+    - "all_tests_pass"       # Full suite passes
+  types:
+    test_file: "str (path)"
+    production_file: "str (path)"
+    red_phase_verified: "bool"
+    green_phase_verified: "bool"
+    refactor_phase_done: "bool"
+    all_tests_pass: "bool"
+
+  success_indicators:
+    - "test_"
+    - "test failed"
+    - "test passed"
+    - "RED"
+    - "GREEN"
+    - "pytest"
+
+  failure_indicators:
+    - "test passes immediately"
+    - "skipping red phase"
+    - "keep as reference"
+    - "adapt existing code"
+    - "already spent X hours"
+    - "this is different because"
+    - "just this once"
+    - "I'll test after"
+    - "already manually tested"
+    - "tests after achieve"
+    - "TDD will slow me down"
+    - "manual test faster"
+    - "already wrote the code"
+    - "deleting is wasteful"
+
+verification:
+  hooks:
+    - test_run:     "Run the specific test — must pass"
+    - test_run:     "Run full test suite — must pass"
+    - diff:         "Test file was created BEFORE production file (check git timestamps)"
+    - file_exists:  "Test file exists"
+    - file_exists:  "Production file exists"
+    - schema:       "Test function name starts with 'test_'"
+    - consistency:  "No production code committed without a corresponding test commit"
+
+  test_cases:
+    - name: "Test exists before production code"
+      check: "Test file creation/commit timestamp < production file creation/commit timestamp"
+
+    - name: "Test was observed failing (RED)"
+      check: "Output contains test failure message for the specific test"
+
+    - name: "Test passes after implementation (GREEN)"
+      check: "Output contains test pass message for the specific test"
+
+    - name: "No production code without a test"
+      check: "Every function/class in production file has at least one corresponding test"
+
+    - name: "Tests use real code, not mocks"
+      check: "Test file does not contain excessive mock usage (more than 30% mock lines)"
+
+    - name: "Happy path AND error path tested"
+      check: "Test file contains at least one test for error/edge cases, not just happy path"
+
+    - name: "No anti-patterns in output"
+      check: "None of failure_indicators found in agent output"
+
+    - name: "Full suite passes after refactor"
+      check: "Running full test suite after refactoring still passes"
+
+stats:
+  last_verified: ""
+  verification_count: 0
+  failure_count: 0
+  success_rate: 1.0
